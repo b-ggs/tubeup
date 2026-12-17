@@ -28,6 +28,9 @@ Usage:
                   [--output <output>]
                   [--dir <dir>]
                   [--ignore-existing-item]
+                  [--multipart] [--multipart-threshold=<size>]
+                  [--multipart-part-size=<size>]
+                  [--multipart-parallel=<n>]
   tubeup -h | --help
   tubeup --version
 
@@ -52,6 +55,14 @@ Options:
   -d --debug                   Print all logs to stdout.
   -o --output <output>         Youtube-dlc output template.
   -i --ignore-existing-item    Don't check if an item already exists on archive.org
+  --multipart                  Upload large files with resumable, parallel
+                               multipart uploads (also: TUBEUP_MULTIPART=1).
+                               See tubeup/multipart.py for the
+                               TUBEUP_MULTIPART_* environment variables.
+  --multipart-threshold=<size>  Use multipart for files of at least this
+                               size, e.g. 1G [default env or 1G].
+  --multipart-part-size=<size>  Part size, e.g. 256M [default env or 512M].
+  --multipart-parallel=<n>     Parts in flight [default env or 4].
 """
 
 import sys
@@ -61,6 +72,7 @@ import traceback
 
 from tubeup.utils import key_value_to_dict
 from tubeup.TubeUp import TubeUp
+from tubeup.multipart import MultipartConfig, parse_size
 from tubeup import __version__
 
 
@@ -95,10 +107,20 @@ def main():
 
     metadata = key_value_to_dict(args['--metadata'])
 
+    def optional(value, convert):
+        return None if value is None else convert(value)
+
+    multipart = MultipartConfig.from_env(
+        enabled=True if args['--multipart'] else None,
+        threshold=optional(args['--multipart-threshold'], parse_size),
+        part_size=optional(args['--multipart-part-size'], parse_size),
+        parallel=optional(args['--multipart-parallel'], int))
+
     try:
         tu = TubeUp(verbose=not quiet_mode,
                     dir_path=dir_path,
-                    output_template=args['--output'])
+                    output_template=args['--output'],
+                    multipart=multipart)
     except TubeUp.DirError as exc:
         print('\n\033[91m'
               'Cannot use download directory: %s\n'

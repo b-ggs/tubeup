@@ -12,6 +12,7 @@ from datetime import datetime
 from yt_dlp import YoutubeDL
 from .utils import (get_itemname, check_is_file_empty,
                     EMPTY_ANNOTATION_FILE)
+from .multipart import MultipartUploader, STATE_SUFFIX
 from logging import getLogger
 from urllib.parse import urlparse
 
@@ -31,7 +32,8 @@ class TubeUp(object):
                  verbose=False,
                  dir_path='~/.tubeup',
                  ia_config_path=None,
-                 output_template=None):
+                 output_template=None,
+                 multipart=None):
         """
         `tubeup` is a tool to archive YouTube by downloading the videos and
         uploading it back to the archive.org.
@@ -45,10 +47,15 @@ class TubeUp(object):
                                 be used in uploading the file.
         :param output_template: A template string that will be used to
                                 generate the output filenames.
+        :param multipart:       A tubeup.multipart.MultipartConfig. If it is
+                                enabled, files at or above its threshold are
+                                uploaded with resumable, parallel multipart
+                                uploads. Default None: upload as before.
         """
         self.dir_path = dir_path
         self.verbose = verbose
         self.ia_config_path = ia_config_path
+        self.multipart = multipart
         self.logger = getLogger(__name__)
         if output_template is None:
             self.output_template = '%(id)s.%(ext)s'
@@ -380,7 +387,9 @@ class TubeUp(object):
 
         # Upload all files with videobase name: e.g. video.mp4,
         # video.info.json, video.srt, etc.
-        files_to_upload = glob.glob(videobasename + '*')
+        # Skip the state files of resumable multipart uploads.
+        files_to_upload = [f for f in glob.glob(videobasename + '*')
+                           if not f.endswith(STATE_SUFFIX)]
 
         # Upload the item to the Internet Archive
         item = internetarchive.get_item(itemname)
@@ -402,10 +411,28 @@ class TubeUp(object):
                 print(msg)
             raise Exception(msg)
 
-        item.upload(files_to_upload, metadata=metadata, retries=9001,
-                    request_kwargs=dict(timeout=(9001, 9001)), delete=True,
-                    verbose=self.verbose, access_key=s3_access_key,
-                    secret_key=s3_secret_key)
+        large_files = []
+        if self.multipart is not None and self.multipart.enabled:
+            large_files = [f for f in files_to_upload
+                           if os.path.getsize(f) >= self.multipart.threshold]
+            files_to_upload = [f for f in files_to_upload
+                               if f not in large_files]
+
+        # Small files first, as before. This creates the item and sets its
+        # metadata before the large files are added to it.
+        if files_to_upload or not large_files:
+            item.upload(files_to_upload, metadata=metadata, retries=9001,
+                        request_kwargs=dict(timeout=(9001, 9001)), delete=True,
+                        verbose=self.verbose, access_key=s3_access_key,
+                        secret_key=s3_secret_key)
+
+        for file_path in sorted(large_files):
+            # The initiate request carries the metadata too, so this also
+            # creates the item if there were no small files.
+            MultipartUploader(itemname, file_path, s3_access_key,
+                              s3_secret_key, metadata=metadata, delete=True,
+                              verbose=self.verbose,
+                              **self.multipart.uploader_kwargs()).upload()
 
         return itemname, metadata
 
