@@ -245,12 +245,19 @@ class MultipartHelperTests(unittest.TestCase):
             'TUBEUP_MULTIPART_PART_SIZE': '50M',
             'TUBEUP_MULTIPART_PARALLEL': '8',
             'TUBEUP_MULTIPART_MIN_SPEED': '1M',
+            'TUBEUP_MULTIPART_REROLL_SPEED': '1.5M',
+            'TUBEUP_MULTIPART_REROLL_TIME': '30',
+            'TUBEUP_MULTIPART_REROLLS': '4',
         }, parallel=2)
         self.assertTrue(config.enabled)
         self.assertEqual(config.threshold, 2 * GiB)
         self.assertEqual(config.part_size, 50 * MiB)
         self.assertEqual(config.parallel, 2)
         self.assertEqual(config.min_speed, MiB)
+        self.assertEqual(config.reroll_speed, 1536 * 1024)
+        self.assertEqual(config.reroll_time, 30)
+        self.assertEqual(config.rerolls, 4)
+        self.assertEqual(config.uploader_kwargs()['rerolls'], 4)
         self.assertFalse(MultipartConfig.from_env({}).enabled)
         self.assertFalse(
             MultipartConfig.from_env({'TUBEUP_MULTIPART': '0'}).enabled)
@@ -307,6 +314,61 @@ class PartReaderTests(unittest.TestCase):
         for _ in range(30):
             clock.now += 1
             r.read(200)
+
+
+    def reroll_reader(self, clock):
+        r = PartReader(self.path, 0, 100000, reroll_speed=100,
+                       reroll_time=20, clock=clock)
+        self.addCleanup(r.close)
+        return r
+
+    def test_slow_start_raises_reroll(self):
+        clock = FakeClock()
+        r = self.reroll_reader(clock)
+        r.read(5000)          # the socket buffer filling up at once
+        for _ in range(19):
+            clock.now += 1
+            r.read(50)        # then 50 B/s
+        clock.now += 1
+        with self.assertRaises(LowSpeedError) as cm:
+            r.read(50)
+        self.assertTrue(cm.exception.reroll)
+        self.assertEqual(cm.exception.seconds, 16)
+        self.assertIn('slow start: 0.00 MiB/s over 16s', str(cm.exception))
+
+    def test_stall_through_grace_is_measured_over_the_whole_window(self):
+        clock = FakeClock()
+        r = self.reroll_reader(clock)
+        clock.now += 1
+        r.read(5000)          # the buffer fills, then nothing for 20s
+        clock.now += 20
+        with self.assertRaises(LowSpeedError) as cm:
+            r.read(50)
+        self.assertTrue(cm.exception.reroll)
+        self.assertEqual(cm.exception.seconds, 20)
+
+    def test_fast_start_is_checked_only_once(self):
+        clock = FakeClock()
+        r = self.reroll_reader(clock)
+        for _ in range(25):
+            clock.now += 1
+            r.read(200)
+        for _ in range(100):  # slow later on: not this check's business
+            clock.now += 1
+            r.read(1)
+
+    def test_seek_restarts_the_start_check(self):
+        clock = FakeClock()
+        r = self.reroll_reader(clock)
+        for _ in range(19):
+            clock.now += 1
+            r.read(10)
+        r.seek(0)             # a rewind, e.g. for a redirect
+        for _ in range(19):
+            clock.now += 1
+            r.read(200)
+        clock.now += 1
+        r.read(200)
 
 
 class SlowPartRuleTests(unittest.TestCase):
@@ -658,6 +720,34 @@ class MultipartUploaderTests(unittest.TestCase):
         self.assertIn('part 1 slow: 0.00 MiB/s for 60s (threshold 0.00 MiB/s),'
                       ' resending (retry 1/30)', out)
         self.assertIn('part 1 was slow 3 times in a row', out)
+
+    def test_slow_start_reconnects_without_using_retries(self):
+        s3 = FakeS3()
+        rerolls = []
+
+        class SlowStart(PartReader):
+            def read(self, size=-1):
+                if self.reroll_speed:
+                    raise LowSpeedError(1000, 15, self.reroll_speed,
+                                        reroll=True)
+                return PartReader.read(self, size)
+
+        def make_reader(*args, **kwargs):
+            rerolls.append(bool(kwargs['reroll_speed']))
+            return SlowStart(*args, **kwargs)
+
+        with patch.object(multipart, 'PartReader', make_reader):
+            with requests_mock.Mocker() as m:
+                self.mock(m, s3)
+                self.uploader(parallel=1, part_size=25000, retries=0,
+                              rerolls=3).upload()
+        self.assertEqual(rerolls, [True, True, True, False])
+        self.assertEqual(s3.completed['video.mp4'], self.data)
+        out = self.out.getvalue()
+        self.assertIn('part 1 slow start: 0.00 MiB/s over 15s (want 1.50 '
+                      'MiB/s), reconnecting (1/3)', out)
+        self.assertIn('reconnecting (3/3); keeping the next connection', out)
+        self.assertIn('retries 0 (0 slow), slow-start reconnects 3', out)
 
     def test_waits_while_ia_is_over_its_limit(self):
         s3 = FakeS3()

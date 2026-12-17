@@ -77,8 +77,23 @@ DEFAULT_MIN_SPEED_TIME = 60        # seconds
 DEFAULT_SLOW_RETRIES = 3
 # A part is also slow if it is below this fraction of the median speed of
 # the last DEFAULT_SPEED_HISTORY parts of this upload that went through, once
-# at least DEFAULT_SPEED_MIN_PARTS have. 0 disables this relative check.
-DEFAULT_MIN_SPEED_RATIO = 0.33
+# at least DEFAULT_SPEED_MIN_PARTS have. 0 disables this relative check. Off
+# by default: it applies for the whole part, so it mostly ends up resending
+# parts that were nearly done when IA throttled their connection, which
+# throws away their progress.
+DEFAULT_MIN_SPEED_RATIO = 0
+# Each new connection to IA-S3 gets a speed that stays about the same for its
+# whole life, anywhere from ~0.3 to ~8 MiB/s from the same machine at the same
+# moment. So each request is measured early: if it is slower than
+# DEFAULT_REROLL_SPEED between REROLL_GRACE and DEFAULT_REROLL_TIME seconds in,
+# it is resent at once on a new connection. That costs a few MiB, where a
+# 512 MiB part left on a 0.3 MiB/s connection takes half an hour. These
+# reconnects don't count as retries. After DEFAULT_REROLLS of them, a part
+# keeps the connection it gets. 0 speed disables this.
+DEFAULT_REROLL_SPEED = 1536 * KiB  # bytes per second
+DEFAULT_REROLL_TIME = 20           # seconds
+DEFAULT_REROLLS = 10
+REROLL_GRACE = 5                   # seconds; skips filling the socket buffer
 DEFAULT_SPEED_HISTORY = 8
 DEFAULT_SPEED_MIN_PARTS = 2
 DEFAULT_CONNECT_TIMEOUT = 60       # seconds
@@ -126,16 +141,22 @@ class S3Error(MultipartError):
 class LowSpeedError(Exception):
     """A part was sent slower than the minimum speed for too long."""
 
-    def __init__(self, speed, seconds, threshold=0, why=None):
+    def __init__(self, speed, seconds, threshold=0, why=None, reroll=False):
         self.speed = speed
         self.seconds = seconds
         self.threshold = threshold
         self.why = why
-        detail = 'threshold %s' % format_speed(threshold)
-        if why:
-            detail += ' = %s' % why
-        super(LowSpeedError, self).__init__(
-            'slow: %s for %ds (%s)' % (format_speed(speed), seconds, detail))
+        self.reroll = reroll
+        if reroll:
+            msg = 'slow start: %s over %ds (want %s)' % (
+                format_speed(speed), seconds, format_speed(threshold))
+        else:
+            detail = 'threshold %s' % format_speed(threshold)
+            if why:
+                detail += ' = %s' % why
+            msg = 'slow: %s for %ds (%s)' % (format_speed(speed), seconds,
+                                              detail)
+        super(LowSpeedError, self).__init__(msg)
 
 
 class UploadStopped(Exception):
@@ -421,6 +442,7 @@ class Progress(object):
         self.samples = collections.deque([(self.start_time, 0)])
         self.retries = 0
         self.slow_aborts = 0
+        self.reconnects = 0
         self.slowdowns = 0
         self.limit_waits = 0
         self._stop = threading.Event()
@@ -459,6 +481,11 @@ class Progress(object):
             self.retries += 1
             if slow:
                 self.slow_aborts += 1
+
+    def part_reconnected(self, number):
+        with self.lock:
+            self.inflight.pop(number, None)
+            self.reconnects += 1
 
     def slowed_down(self):
         with self.lock:
@@ -511,6 +538,8 @@ class Progress(object):
                        self.parts_total, len(self.inflight), self.retries))
             if self.slow_aborts:
                 line += ' (%d slow)' % self.slow_aborts
+            if self.reconnects:
+                line += '  slow-start reconnects %d' % self.reconnects
             if self.slowdowns or self.limit_waits:
                 busy = []
                 if self.slowdowns:
@@ -535,11 +564,11 @@ class Progress(object):
             new = self.completed_bytes
             average = new / elapsed if elapsed > 0 else 0.0
             return ('uploaded %s in %s (%s avg), %d parts sent, %d resumed '
-                    '(%s), retries %d (%d slow)'
+                    '(%s), retries %d (%d slow), slow-start reconnects %d'
                     % (format_size(new), format_duration(elapsed),
                        format_speed(average), self.parts_done - self.resumed_parts,
                        self.resumed_parts, format_size(self.resumed_bytes),
-                       self.retries, self.slow_aborts))
+                       self.retries, self.slow_aborts, self.reconnects))
 
     def start(self):
         if not self.enabled or not self.interval or self.interval <= 0:
@@ -616,17 +645,25 @@ class PartReader(object):
     LowSpeedError when fewer than min_speed bytes/s were read over the last
     min_speed_time seconds. min_speed is a number, or a callable that
     returns (bytes_per_second, explanation), like PartSpeeds.threshold.
+
+    With reroll_speed, it also raises LowSpeedError (with reroll=True) once,
+    reroll_time seconds after the body started, if fewer than reroll_speed
+    bytes/s were read since the grace period ended.
     """
 
     def __init__(self, path, offset, length, on_read=None, min_speed=0,
                  min_speed_time=DEFAULT_MIN_SPEED_TIME, stop_event=None,
-                 clock=time.monotonic):
+                 clock=time.monotonic, reroll_speed=0,
+                 reroll_time=DEFAULT_REROLL_TIME):
         self.path = path
         self.offset = offset
         self.length = length
         self.on_read = on_read
         self.min_speed = min_speed or 0
         self.min_speed_time = min_speed_time
+        self.reroll_speed = reroll_speed or 0
+        self.reroll_time = reroll_time or 0
+        self.reroll_grace = min(REROLL_GRACE, self.reroll_time / 4.0)
         self.stop_event = stop_event
         self.clock = clock
         self._f = open(path, 'rb')
@@ -638,6 +675,9 @@ class PartReader(object):
         now = self.clock()
         self._start = now
         self._samples = collections.deque([(now, self._pos)])
+        self._reroll_mark = None
+        self._reroll_last = (now, self._pos)
+        self._reroll_done = not (self.reroll_speed and self.reroll_time)
 
     def __len__(self):
         return self.length
@@ -683,10 +723,33 @@ class PartReader(object):
             return self.min_speed()
         return self.min_speed, None
 
+    def _check_start(self, now):
+        elapsed = now - self._start
+        if self._reroll_mark is None:
+            if elapsed < self.reroll_grace:
+                self._reroll_last = (now, self._pos)
+                return
+            # Measure from the last read before the grace period ended, so
+            # a connection that stalled through it isn't measured over a
+            # window of almost nothing.
+            self._reroll_mark = self._reroll_last
+        if elapsed < self.reroll_time:
+            return
+        self._reroll_done = True
+        t0, p0 = self._reroll_mark
+        if now <= t0:
+            return
+        speed = (self._pos - p0) / (now - t0)
+        if speed < self.reroll_speed:
+            raise LowSpeedError(speed, now - t0, self.reroll_speed,
+                                reroll=True)
+
     def _check_speed(self):
+        now = self.clock()
+        if not self._reroll_done:
+            self._check_start(now)
         if not self.min_speed or not self.min_speed_time:
             return
-        now = self.clock()
         samples = self._samples
         if now - samples[-1][0] >= 1:
             samples.append((now, self._pos))
@@ -739,6 +802,12 @@ class MultipartUploader(object):
                               0 disables this relative check.
     :param slow_retries:      Slow aborts in a row after which a part is
                               sent without the speed check.
+    :param reroll_speed:      Minimum bytes/s early in each part request;
+                              a slower one is resent at once on a new
+                              connection. 0 disables.
+    :param reroll_time:       Seconds into a request when it is measured.
+    :param rerolls:           Slow-start reconnects per part, after which
+                              the part keeps the connection it gets.
     :param timeout:           (connect, read) timeout in seconds per request.
     :param progress_interval: Seconds between status lines, 0 to disable.
     :param queue_derive:      Queue IA's derive task after the upload.
@@ -762,6 +831,8 @@ class MultipartUploader(object):
                  min_speed_time=DEFAULT_MIN_SPEED_TIME,
                  min_speed_ratio=DEFAULT_MIN_SPEED_RATIO,
                  slow_retries=DEFAULT_SLOW_RETRIES,
+                 reroll_speed=DEFAULT_REROLL_SPEED,
+                 reroll_time=DEFAULT_REROLL_TIME, rerolls=DEFAULT_REROLLS,
                  timeout=(DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT),
                  progress_interval=DEFAULT_PROGRESS_INTERVAL,
                  queue_derive=True, keep_old_version=False, delete=False,
@@ -784,6 +855,9 @@ class MultipartUploader(object):
         self.min_speed = min_speed
         self.min_speed_time = min_speed_time
         self.slow_retries = slow_retries
+        self.reroll_speed = reroll_speed or 0
+        self.reroll_time = reroll_time
+        self.rerolls = max(0, int(rerolls))
         self.part_speeds = PartSpeeds(min_speed, min_speed_ratio)
         self.clock = clock
         self.timeout = timeout
@@ -862,7 +936,9 @@ class MultipartUploader(object):
         :param prepared:   Called for each attempt to get a PreparedRequest
                            (used for the initiate request).
         :param on_fail:    Called with (exception_or_None, slow) when an
-                           attempt fails and will be retried.
+                           attempt fails and will be retried, and with
+                           (reason, True, True) for a slow-start reconnect,
+                           which doesn't count as a retry.
         :param retry_codes: Extra S3 error codes to treat as retriable.
         :param gate:       Wait for IA's check_limit before each attempt.
         """
@@ -876,6 +952,7 @@ class MultipartUploader(object):
             body = make_body() if make_body is not None else data
             reason = None
             slow = False
+            reroll = False
             try:
                 session = self._session()
                 if prepared is not None:
@@ -891,6 +968,7 @@ class MultipartUploader(object):
                 self._reset_session()
                 reason = str(e)
                 slow = True
+                reroll = e.reroll
             except (requests.RequestException, OSError) as e:
                 self._reset_session()
                 reason = '%s: %s' % (type(e).__name__, e)
@@ -924,6 +1002,14 @@ class MultipartUploader(object):
                 else:
                     raise S3Error(response.status_code, code, message, what)
 
+            if reroll:
+                # A slow connection, caught early: reconnect at once. The
+                # body only offers this a bounded number of times.
+                if on_fail is not None:
+                    on_fail(reason, True, True)
+                else:
+                    self._event('%s %s, reconnecting' % (what, reason))
+                continue
             if attempt >= self.retries:
                 if on_fail is not None:
                     on_fail(reason, slow)
@@ -1072,6 +1158,7 @@ class MultipartUploader(object):
         params = {'partNumber': number, 'uploadId': upload_id}
         progress = self.progress
         slow_in_a_row = [0]
+        reconnects = [0]
         started = [None]
 
         def make_body():
@@ -1079,16 +1166,29 @@ class MultipartUploader(object):
             started[0] = self.clock()
             check = (slow_in_a_row[0] < self.slow_retries and
                      (self.min_speed or self.part_speeds.ratio))
+            reroll = reconnects[0] < self.rerolls
             return PartReader(self.path, offset, length,
                               on_read=lambda n: progress.add_sent(number, n),
                               min_speed=(self.part_speeds.threshold if check
                                          else 0),
                               min_speed_time=self.min_speed_time,
-                              stop_event=self._stop)
+                              stop_event=self._stop,
+                              reroll_speed=(self.reroll_speed if reroll
+                                            else 0),
+                              reroll_time=self.reroll_time)
 
-        def on_fail(reason, slow):
+        def on_fail(reason, slow, reroll=False):
             if reason is None:
                 progress.part_abandoned(number)
+                return
+            if reroll:
+                reconnects[0] += 1
+                progress.part_reconnected(number)
+                msg = 'part %d %s, reconnecting (%d/%d)' % (
+                    number, reason, reconnects[0], self.rerolls)
+                if reconnects[0] == self.rerolls:
+                    msg += '; keeping the next connection'
+                self._event(msg)
                 return
             progress.part_failed(number, slow)
             slow_in_a_row[0] = slow_in_a_row[0] + 1 if slow else 0
@@ -1375,6 +1475,9 @@ class MultipartConfig(object):
         'min_speed_time': ('TUBEUP_MULTIPART_MIN_SPEED_TIME', int),
         'min_speed_ratio': ('TUBEUP_MULTIPART_MIN_SPEED_RATIO', float),
         'slow_retries': ('TUBEUP_MULTIPART_SLOW_RETRIES', int),
+        'reroll_speed': ('TUBEUP_MULTIPART_REROLL_SPEED', parse_size),
+        'reroll_time': ('TUBEUP_MULTIPART_REROLL_TIME', int),
+        'rerolls': ('TUBEUP_MULTIPART_REROLLS', int),
         'read_timeout': ('TUBEUP_MULTIPART_TIMEOUT', int),
         'slowdown_budget': ('TUBEUP_MULTIPART_SLOWDOWN_BUDGET', int),
         'check_limit': ('TUBEUP_MULTIPART_CHECK_LIMIT', _env_bool),
@@ -1388,6 +1491,8 @@ class MultipartConfig(object):
                  min_speed_time=DEFAULT_MIN_SPEED_TIME,
                  min_speed_ratio=DEFAULT_MIN_SPEED_RATIO,
                  slow_retries=DEFAULT_SLOW_RETRIES,
+                 reroll_speed=DEFAULT_REROLL_SPEED,
+                 reroll_time=DEFAULT_REROLL_TIME, rerolls=DEFAULT_REROLLS,
                  read_timeout=DEFAULT_READ_TIMEOUT,
                  progress_interval=DEFAULT_PROGRESS_INTERVAL,
                  slowdown_budget=DEFAULT_SLOWDOWN_BUDGET, check_limit=True,
@@ -1401,6 +1506,9 @@ class MultipartConfig(object):
         self.min_speed_time = min_speed_time
         self.min_speed_ratio = min_speed_ratio
         self.slow_retries = slow_retries
+        self.reroll_speed = reroll_speed
+        self.reroll_time = reroll_time
+        self.rerolls = rerolls
         self.read_timeout = read_timeout
         self.progress_interval = progress_interval
         self.slowdown_budget = slowdown_budget
@@ -1432,6 +1540,8 @@ class MultipartConfig(object):
                     min_speed_time=self.min_speed_time,
                     min_speed_ratio=self.min_speed_ratio,
                     slow_retries=self.slow_retries,
+                    reroll_speed=self.reroll_speed,
+                    reroll_time=self.reroll_time, rerolls=self.rerolls,
                     timeout=(DEFAULT_CONNECT_TIMEOUT, self.read_timeout),
                     progress_interval=self.progress_interval,
                     slowdown_budget=self.slowdown_budget,
@@ -1511,6 +1621,17 @@ def main(argv=None):
                         help='slow aborts in a row after which a part is '
                              'sent without the speed check '
                              '(default: %(default)s)')
+    parser.add_argument('--reroll-speed', type=parse_size,
+                        default=env.reroll_speed,
+                        help='reconnect at once if a part is slower than '
+                             'this many bytes/s early on, e.g. 1.5M; 0 '
+                             'disables (default: %(default)s)')
+    parser.add_argument('--reroll-time', type=int, default=env.reroll_time,
+                        help='seconds into a part when --reroll-speed is '
+                             'checked (default: %(default)s)')
+    parser.add_argument('--rerolls', type=int, default=env.rerolls,
+                        help='slow-start reconnects per part '
+                             '(default: %(default)s)')
     parser.add_argument('--timeout', type=int, default=env.read_timeout,
                         help='socket read/write timeout in seconds '
                              '(default: %(default)s)')
@@ -1562,6 +1683,8 @@ def main(argv=None):
         retries=args.retries, min_speed=args.min_speed,
         min_speed_time=args.min_speed_time,
         min_speed_ratio=args.min_speed_ratio, slow_retries=args.slow_retries,
+        reroll_speed=args.reroll_speed, reroll_time=args.reroll_time,
+        rerolls=args.rerolls,
         timeout=(DEFAULT_CONNECT_TIMEOUT, args.timeout),
         progress_interval=args.progress_interval,
         slowdown_budget=args.slowdown_budget, check_limit=args.check_limit,
