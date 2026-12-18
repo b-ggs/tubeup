@@ -555,7 +555,7 @@ class ProgressTests(unittest.TestCase):
         self.assertNotIn('\r', line)
         self.assertEqual(
             line,
-            '[multipart] v1.mp4  1.75/10.00 GiB (17.5%)  20.00 MiB/s now, '
+            '[multipart 0:01:04] v1.mp4  1.75/10.00 GiB (17.5%)  20.00 MiB/s now, '
             '12.00 MiB/s avg  ETA 11m44s  parts 2/100 (1 active)  '
             'retries 1 (1 slow)  resumed 1.0 GiB\n')
 

@@ -224,6 +224,14 @@ def format_duration(seconds):
     return '%ds' % s
 
 
+def format_elapsed(seconds):
+    """H:MM:SS, for the time since an upload started."""
+    seconds = max(0, int(seconds))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return '%d:%02d:%02d' % (h, m, s)
+
+
 def choose_part_size(file_size, part_size):
     """
     Return a part size that keeps the upload within S3's limits: at least
@@ -426,6 +434,8 @@ class Progress(object):
     """
     Thread-safe progress tracker that prints self-contained,
     newline-terminated status lines (no ``\\r``) at a fixed interval.
+    Every line it prints starts with the time since the upload started,
+    like ``[multipart 1:02:03]``.
 
     Progress counts bytes as they are handed to the socket, including parts
     in flight, so lines move smoothly. Bytes that IA already had when the
@@ -466,7 +476,8 @@ class Progress(object):
         if not self.enabled:
             return
         out = self.out or sys.stdout
-        print('[multipart] %s' % msg, file=out, flush=True)
+        elapsed = format_elapsed(self.clock() - self.start_time)
+        print('[multipart %s] %s' % (elapsed, msg), file=out, flush=True)
 
     def event(self, msg):
         log.info('%s: %s', self.name, msg)
