@@ -516,6 +516,10 @@ class SlowIATests(unittest.TestCase):
         self.assertIsNone(w.floor(50))           # never raises the floor
         clock.now += 600
         self.assertFalse(w.active())
+        # The lower floor outlasts the period, until a connection is fast.
+        self.assertEqual(w.floor(256), (100, 'IA slow: 0.5 x 0.00 MiB/s'))
+        self.assertIsNone(w.record(100, False))
+        self.assertIsNone(w.record(900, True))
         self.assertIsNone(w.floor(256))
         self.assertIsNone(w.record(100, False))
         self.assertIsNone(w.record(100, False))

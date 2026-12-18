@@ -100,7 +100,10 @@ REROLL_GRACE = 5                   # seconds; skips filling the socket buffer
 # at DEFAULT_REROLL_SPEED, the upload stops reconnecting for
 # DEFAULT_SLOW_IA_TIME seconds, and the minimum speed drops to
 # SLOW_IA_FLOOR_RATIO times the median speed of those connections (if that
-# is lower). Then it checks again. 0 disables this.
+# is lower). Then it checks connections again, but the lower minimum stays
+# until one of them is fast: parts sent while IA was slow are often still
+# going at that speed, and resending them throws away their progress.
+# 0 disables this.
 DEFAULT_SLOW_IA_AFTER = 6
 DEFAULT_SLOW_IA_TIME = 600         # seconds
 SLOW_IA_FLOOR_RATIO = 0.5
@@ -657,8 +660,8 @@ class SlowIA(object):
     is slow for every connection and checking more of them won't help.
 
     After `after` failed checks in a row, a slow period starts that lasts
-    `duration` seconds. During it, checks aren't recorded, and floor()
-    offers a lower minimum speed.
+    `duration` seconds, during which checks aren't recorded. From then on,
+    until a check passes, floor() offers a lower minimum speed.
     """
 
     def __init__(self, after=DEFAULT_SLOW_IA_AFTER,
@@ -691,6 +694,7 @@ class SlowIA(object):
                 return None
             if ok:
                 self.misses = []
+                self.speed = None
                 return None
             self.misses.append(speed)
             if len(self.misses) < self.after:
@@ -704,13 +708,14 @@ class SlowIA(object):
 
     def floor(self, threshold):
         """
-        During a slow period, (bytes_per_second, explanation) to use instead
-        of `threshold` if that is lower; otherwise None.
+        Since a slow period started and until a check passes,
+        (bytes_per_second, explanation) to use instead of `threshold` if
+        that is lower; otherwise None.
         """
         with self.lock:
-            if not self._active():
-                return None
             speed = self.speed
+        if speed is None:
+            return None
         lowered = SLOW_IA_FLOOR_RATIO * speed
         if lowered >= threshold:
             return None
