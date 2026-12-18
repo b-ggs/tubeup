@@ -14,7 +14,7 @@ import requests_mock
 from tubeup import multipart
 from tubeup.multipart import (
     MultipartConfig, MultipartError, MultipartUploader, PartReader, Progress,
-    LowSpeedError, PartSpeeds, S3Error, build_complete_xml, choose_part_size,
+    LowSpeedError, PartSpeeds, S3Error, SlowIA, build_complete_xml, choose_part_size,
     load_state, parse_error, parse_list_parts, parse_size, plan_parts,
     save_state, state_matches, state_path_for, MiB, GiB)
 from tubeup.TubeUp import TubeUp
@@ -248,6 +248,8 @@ class MultipartHelperTests(unittest.TestCase):
             'TUBEUP_MULTIPART_REROLL_SPEED': '1.5M',
             'TUBEUP_MULTIPART_REROLL_TIME': '30',
             'TUBEUP_MULTIPART_REROLLS': '4',
+            'TUBEUP_MULTIPART_SLOW_IA_AFTER': '8',
+            'TUBEUP_MULTIPART_SLOW_IA_TIME': '300',
         }, parallel=2)
         self.assertTrue(config.enabled)
         self.assertEqual(config.threshold, 2 * GiB)
@@ -258,6 +260,8 @@ class MultipartHelperTests(unittest.TestCase):
         self.assertEqual(config.reroll_time, 30)
         self.assertEqual(config.rerolls, 4)
         self.assertEqual(config.uploader_kwargs()['rerolls'], 4)
+        self.assertEqual(config.uploader_kwargs()['slow_ia_after'], 8)
+        self.assertEqual(config.uploader_kwargs()['slow_ia_time'], 300)
         self.assertFalse(MultipartConfig.from_env({}).enabled)
         self.assertFalse(
             MultipartConfig.from_env({'TUBEUP_MULTIPART': '0'}).enabled)
@@ -346,6 +350,22 @@ class PartReaderTests(unittest.TestCase):
             r.read(50)
         self.assertTrue(cm.exception.reroll)
         self.assertEqual(cm.exception.seconds, 20)
+
+    def test_start_check_reports_its_result(self):
+        for speed, ok in ((200, True), (50, False)):
+            clock = FakeClock()
+            seen = []
+            r = PartReader(self.path, 0, 100000, reroll_speed=100,
+                           reroll_time=20, clock=clock,
+                           on_start=lambda *a: seen.append(a))
+            self.addCleanup(r.close)
+            try:
+                for _ in range(25):
+                    clock.now += 1
+                    r.read(speed)
+            except LowSpeedError:
+                pass
+            self.assertEqual(seen, [(speed, ok)])
 
     def test_fast_start_is_checked_only_once(self):
         clock = FakeClock()
@@ -476,6 +496,37 @@ class SlowPartRuleTests(unittest.TestCase):
         self.assertIn('part 1 was slow 2 times in a row', out)
         self.assertLess(out.index('resending (retry 2/30)'),
                         out.index('part 1 was slow 2 times in a row'))
+
+
+class SlowIATests(unittest.TestCase):
+    def test_slow_period_after_misses_in_a_row(self):
+        clock = FakeClock()
+        w = SlowIA(after=3, duration=600, clock=clock)
+        self.assertIsNone(w.record(100, False))
+        self.assertIsNone(w.record(300, False))
+        self.assertIsNone(w.record(900, True))   # a good one resets the count
+        self.assertIsNone(w.record(100, False))
+        self.assertIsNone(w.record(300, False))
+        self.assertFalse(w.active())
+        self.assertEqual(w.record(200, False), 200)
+        self.assertTrue(w.active())
+        self.assertEqual(w.periods, 1)
+        self.assertIsNone(w.record(10, False))   # not counted while active
+        self.assertEqual(w.floor(256), (100, 'IA slow: 0.5 x 0.00 MiB/s'))
+        self.assertIsNone(w.floor(50))           # never raises the floor
+        clock.now += 600
+        self.assertFalse(w.active())
+        self.assertIsNone(w.floor(256))
+        self.assertIsNone(w.record(100, False))
+        self.assertIsNone(w.record(100, False))
+        self.assertEqual(w.record(100, False), 100)
+        self.assertEqual(w.periods, 2)
+
+    def test_disabled(self):
+        w = SlowIA(after=0)
+        for _ in range(20):
+            self.assertIsNone(w.record(1, False))
+        self.assertFalse(w.active())
 
 
 class ProgressTests(unittest.TestCase):
@@ -748,6 +799,40 @@ class MultipartUploaderTests(unittest.TestCase):
                       'MiB/s), reconnecting (1/3)', out)
         self.assertIn('reconnecting (3/3); keeping the next connection', out)
         self.assertIn('retries 0 (0 slow), slow-start reconnects 3', out)
+
+    def test_slow_ia_stops_reconnects_and_lowers_the_floor(self):
+        s3 = FakeS3()
+        calls = []
+
+        class AllSlow(PartReader):
+            def read(self, size=-1):
+                if self.reroll_speed:
+                    self.on_start(100 * 1024, False)
+                    raise LowSpeedError(100 * 1024, 15, self.reroll_speed,
+                                        reroll=True)
+                return PartReader.read(self, size)
+
+        def make_reader(*args, **kwargs):
+            min_speed = kwargs['min_speed']
+            calls.append((bool(kwargs['reroll_speed']),
+                          min_speed()[0] if callable(min_speed)
+                          else min_speed))
+            return AllSlow(*args, **kwargs)
+
+        with patch.object(multipart, 'PartReader', make_reader):
+            with requests_mock.Mocker() as m:
+                self.mock(m, s3)
+                self.uploader(parallel=1, part_size=25000, retries=0,
+                              rerolls=10, slow_ia_after=3,
+                              min_speed=256 * 1024).upload()
+        self.assertEqual(calls, [(True, 256 * 1024)] * 3 +
+                                [(False, 50 * 1024)])
+        self.assertEqual(s3.completed['video.mp4'], self.data)
+        out = self.out.getvalue()
+        self.assertIn('IA looks slow: the last 3 connections were all under '
+                      '1.50 MiB/s (median 0.10 MiB/s); not reconnecting for '
+                      '10m00s, minimum speed 0.05 MiB/s', out)
+        self.assertIn('slow-start reconnects 3, IA slow periods 1', out)
 
     def test_waits_while_ia_is_over_its_limit(self):
         s3 = FakeS3()
